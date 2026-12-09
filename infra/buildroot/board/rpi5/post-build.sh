@@ -25,9 +25,9 @@ RELEASE_KEY="${SHOWROOM_RELEASE_PUBLIC_KEY:-$(tr -d '[:space:]' <"${PI_IMAGE}/re
 KEYRING="${SHOWROOM_RAUC_KEYRING:?SHOWROOM_RAUC_KEYRING must name the RAUC signing CA certificate}"
 
 # yt-dlp's standalone arm64 build, so the image needs no Python.
-YTDLP_VERSION=2026.07.04
+YTDLP_VERSION=2026.12.06
 YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux_aarch64"
-YTDLP_SHA256=b6ce97646773070d7a7ffd6bbbdcaecb47c48483909c54c915bf08a7a9b5e0b1
+YTDLP_SHA256=08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31
 
 fail() {
   echo "post-build: $*" >&2

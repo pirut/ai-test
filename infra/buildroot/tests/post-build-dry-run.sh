@@ -78,7 +78,7 @@ config="${field}/etc/showroom-agent/config.env"
 has_line "${config}" 'SHOWROOM_SETUP_HOTSPOT=1'
 has_line "${config}" 'SHOWROOM_SYSTEM_UPDATE_COMMAND=/usr/libexec/showroom/showroom-os-install'
 has_line "${config}" 'SHOWROOM_REBOOT_COMMAND=/usr/libexec/showroom/showroom-reboot'
-has_line "${config}" 'SHOWROOM_YTDLP_MANAGED_VERSION=2026.07.04-aarch64'
+has_line "${config}" 'SHOWROOM_YTDLP_MANAGED_VERSION=2026.12.06-aarch64'
 grep -qE '^SHOWROOM_RELEASE_PUBLIC_KEY=[A-Za-z0-9+/]{43}=$' "${config}" || fail "config.env has no release public key"
 grep -qE '^SHOWROOM_API_BASE_URL=https://' "${config}" || fail "config.env has no dashboard URL"
 # Every setting once: the agent's EnvironmentFile takes the last one silently.
