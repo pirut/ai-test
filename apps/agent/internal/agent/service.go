@@ -250,7 +250,11 @@ func ensureKioskRuntimeCompatibility() (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	if !strings.Contains(string(source), notifyLine) {
+	// Images from Aug-Oct 2026 shipped a sync_mpv_playlist that never records
+	// what it appended, so each newly saved video is appended again every
+	// second and plays over and over. Those scripts have no readiness line, so
+	// the broken sync alone is reason enough to run the repaired copy.
+	if !strings.Contains(string(source), notifyLine) && !hasBrokenMpvPlaylistSync(string(source)) {
 		return false, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(compatibilityPath), 0o755); err != nil {
@@ -277,6 +281,36 @@ func ensureKioskRuntimeCompatibility() (bool, error) {
 	}
 	log.Printf("installed runtime compatibility for legacy kiosk readiness handshake")
 	return restartNeeded, nil
+}
+
+const brokenMpvSyncImports = "<<'PY'\nimport json\nimport socket\nimport sys\n\ndef read_playlist(path):\n"
+const fixedMpvSyncImports = "<<'PY'\nimport json\nimport os\nimport socket\nimport sys\n\ndef read_playlist(path):\n"
+
+// The append loop that took the first line on the socket as the reply. mpv
+// broadcasts events on the same socket, so an event could be read instead.
+const unmatchedMpvAppendLoop = `    for path in desired[len(loaded):]:
+        client.sendall((json.dumps({"command": ["loadfile", path, "append"]}) + "\n").encode("utf-8"))
+        response = json.loads(client.recv(65536).decode("utf-8").splitlines()[0])
+        if response.get("error") != "success":
+            raise SystemExit(3)`
+const matchedMpvAppendLoop = `    responses = client.makefile("r", encoding="utf-8")
+    # mpv broadcasts events on the same socket, so match replies by request_id.
+    for request_id, path in enumerate(desired[len(loaded):], start=1):
+        client.sendall((json.dumps({"command": ["loadfile", path, "append"], "request_id": request_id}) + "\n").encode("utf-8"))
+        while True:
+            response = json.loads(responses.readline())
+            if response.get("request_id") == request_id:
+                break
+        if response.get("error") != "success":
+            raise SystemExit(3)`
+
+func hasBrokenMpvPlaylistSync(script string) bool {
+	return strings.Contains(script, brokenMpvSyncImports) || strings.Contains(script, unmatchedMpvAppendLoop)
+}
+
+func repairMpvPlaylistSync(script string) string {
+	script = strings.ReplaceAll(script, brokenMpvSyncImports, fixedMpvSyncImports)
+	return strings.ReplaceAll(script, unmatchedMpvAppendLoop, matchedMpvAppendLoop)
 }
 
 func applyKioskPlaylistCompatibility(script string) string {
@@ -523,7 +557,7 @@ PY
 			1,
 		)
 	}
-	return script
+	return repairMpvPlaylistSync(script)
 }
 
 func (s *Service) runWatchdogLoop(ctx context.Context) {

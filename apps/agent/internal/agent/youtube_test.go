@@ -321,3 +321,38 @@ func TestManifestPlaylistSizeIncludesScheduledAssets(t *testing.T) {
 		t.Fatalf("manifest playlist size = %d, want 3", got)
 	}
 }
+
+// Images from August 2026 shipped a playlist sync that used os.replace without
+// importing os: every newly saved video was appended to mpv again each second
+// and played over and over. The agent repairs that script in place.
+func TestKioskCompatibilityRepairsRepeatingPlaylistSync(t *testing.T) {
+	t.Parallel()
+
+	shipped, err := os.ReadFile("testdata/start-kiosk-2026-08.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasBrokenMpvPlaylistSync(string(shipped)) {
+		t.Fatal("the August script is not recognised as broken")
+	}
+	patched := applyKioskPlaylistCompatibility(string(shipped))
+	if hasBrokenMpvPlaylistSync(patched) {
+		t.Fatal("the repaired script still has the broken sync")
+	}
+	start := strings.Index(patched, "sync_mpv_playlist() {")
+	end := strings.Index(patched[start:], "\nPY\n")
+	sync := patched[start : start+end]
+	for _, expected := range []string{"import os\n", `"request_id": request_id`, "os.replace("} {
+		if !strings.Contains(sync, expected) {
+			t.Fatalf("repaired sync_mpv_playlist is missing %q", expected)
+		}
+	}
+
+	current, err := os.ReadFile("../../../../infra/pi-image/systemd/start-kiosk.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasBrokenMpvPlaylistSync(string(current)) {
+		t.Fatal("the current kiosk script is flagged as broken")
+	}
+}
