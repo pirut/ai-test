@@ -175,3 +175,62 @@ func TestFailedDownloadDoesNotAskForAnotherPass(t *testing.T) {
 	default:
 	}
 }
+
+// Switching a screen to other content and back must not throw away media it
+// already saved: it took hours to download a long YouTube playlist, and
+// some of it may not download again. Earlier media stays on the card until a
+// new download needs the space.
+func TestSwitchingContentBackReusesSavedMedia(t *testing.T) {
+	backend := &manifestServer{}
+	service, stateRoot := newLinkTestService(t, backend)
+	pairForTest(t, service)
+	host := serverHost(t, service)
+	playlist := func(version string, url func(id string) string, ids ...string) map[string]interface{} {
+		items := []map[string]interface{}{}
+		for _, id := range ids {
+			items = append(items, map[string]interface{}{
+				"id": "item-" + id, "assetId": "asset" + id, "assetType": "image", "url": url(id),
+			})
+		}
+		return map[string]interface{}{"manifestVersion": version, "deviceId": "device-1", "defaultPlaylist": items}
+	}
+	online := func(id string) string { return "http://" + host + "/media/ok-" + id + ".jpg" }
+	offline := func(id string) string { return "http://" + host + "/media/unavailable-" + id + ".jpg" }
+	syncAll := func() {
+		t.Helper()
+		for pass := 0; pass < 10; pass++ {
+			if err := service.syncOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-service.syncTrigger:
+				continue
+			default:
+			}
+			return
+		}
+		t.Fatal("sync keeps asking for another pass")
+	}
+
+	backend.manifest = playlist("v1", online, "a1", "a2", "a3")
+	syncAll()
+	for version, id := range map[string]string{"v2": "b1", "v3": "c1", "v4": "d1"} {
+		backend.mu.Lock()
+		backend.manifest = playlist(version, online, id)
+		backend.mu.Unlock()
+		syncAll()
+	}
+	// The original playlist comes back, but its media can no longer be fetched.
+	backend.mu.Lock()
+	backend.manifest = playlist("v5", offline, "a1", "a2", "a3")
+	backend.mu.Unlock()
+	syncAll()
+
+	local := readLocalManifest(t, stateRoot)
+	if len(local.DefaultPlaylist) != 3 {
+		t.Fatalf("playing %d of 3 items after switching back: %+v", len(local.DefaultPlaylist), local.DefaultPlaylist)
+	}
+	if status := service.store.PlayerStatus(); status.PendingItems != 0 {
+		t.Fatalf("status after switching back: %+v", status)
+	}
+}

@@ -250,7 +250,11 @@ func ensureKioskRuntimeCompatibility() (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	if !strings.Contains(string(source), notifyLine) {
+	// Images from Aug-Oct 2026 shipped a sync_mpv_playlist that never records
+	// what it appended, so each newly saved video is appended again every
+	// second and plays over and over. Those scripts have no readiness line, so
+	// the broken sync alone is reason enough to run the repaired copy.
+	if !strings.Contains(string(source), notifyLine) && !hasBrokenMpvPlaylistSync(string(source)) {
 		return false, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(compatibilityPath), 0o755); err != nil {
@@ -277,6 +281,36 @@ func ensureKioskRuntimeCompatibility() (bool, error) {
 	}
 	log.Printf("installed runtime compatibility for legacy kiosk readiness handshake")
 	return restartNeeded, nil
+}
+
+const brokenMpvSyncImports = "<<'PY'\nimport json\nimport socket\nimport sys\n\ndef read_playlist(path):\n"
+const fixedMpvSyncImports = "<<'PY'\nimport json\nimport os\nimport socket\nimport sys\n\ndef read_playlist(path):\n"
+
+// The append loop that took the first line on the socket as the reply. mpv
+// broadcasts events on the same socket, so an event could be read instead.
+const unmatchedMpvAppendLoop = `    for path in desired[len(loaded):]:
+        client.sendall((json.dumps({"command": ["loadfile", path, "append"]}) + "\n").encode("utf-8"))
+        response = json.loads(client.recv(65536).decode("utf-8").splitlines()[0])
+        if response.get("error") != "success":
+            raise SystemExit(3)`
+const matchedMpvAppendLoop = `    responses = client.makefile("r", encoding="utf-8")
+    # mpv broadcasts events on the same socket, so match replies by request_id.
+    for request_id, path in enumerate(desired[len(loaded):], start=1):
+        client.sendall((json.dumps({"command": ["loadfile", path, "append"], "request_id": request_id}) + "\n").encode("utf-8"))
+        while True:
+            response = json.loads(responses.readline())
+            if response.get("request_id") == request_id:
+                break
+        if response.get("error") != "success":
+            raise SystemExit(3)`
+
+func hasBrokenMpvPlaylistSync(script string) bool {
+	return strings.Contains(script, brokenMpvSyncImports) || strings.Contains(script, unmatchedMpvAppendLoop)
+}
+
+func repairMpvPlaylistSync(script string) string {
+	script = strings.ReplaceAll(script, brokenMpvSyncImports, fixedMpvSyncImports)
+	return strings.ReplaceAll(script, unmatchedMpvAppendLoop, matchedMpvAppendLoop)
 }
 
 func applyKioskPlaylistCompatibility(script string) string {
@@ -523,7 +557,7 @@ PY
 			1,
 		)
 	}
-	return script
+	return repairMpvPlaylistSync(script)
 }
 
 func (s *Service) runWatchdogLoop(ctx context.Context) {
@@ -688,13 +722,18 @@ func (s *Service) syncManifest(ctx context.Context, credential string) error {
 		// Tell the dashboard about a new problem, or that one cleared.
 		defer s.requestHeartbeat()
 	}
+	// Media from earlier content stays on the card, and on record so it can be
+	// reused, until the card needs the space (freeCacheSpace). Switching a
+	// screen to another playlist and back must not throw away a playlist that
+	// took hours to download.
+	earlierAssets := s.retainedEarlierAssets(cachedAssets, previousAssets, previousState.PreviousCachedAssets)
 	if err := s.store.Update(func(next *state.DeviceState) {
 		next.SyncError = syncIssue
 		next.PendingItems = max(0, manifestAssetCount(manifest)-len(cachedAssets))
 		next.DeviceID = manifest.DeviceID
 		next.ManifestVersion = manifest.ManifestVersion
 		next.PreviousManifestVersion = previousState.ManifestVersion
-		next.PreviousCachedAssets = previousAssets
+		next.PreviousCachedAssets = earlierAssets
 		next.LastSyncAt = nowRFC3339()
 		next.LastCloudContactAt = nowRFC3339()
 		next.CachedAssets = cachedAssets
@@ -702,16 +741,6 @@ func (s *Service) syncManifest(ctx context.Context, credential string) error {
 		return err
 	}
 
-	retained := make(map[string]state.AssetRecord, len(cachedAssets)+len(previousAssets))
-	for id, record := range cachedAssets {
-		retained[id] = record
-	}
-	for id, record := range previousAssets {
-		if _, ok := retained[id]; !ok {
-			retained[id] = record
-		}
-	}
-	s.pruneCachedAssets(previousState.PreviousCachedAssets, retained)
 	if savedNewAsset(previousAssets, cachedAssets) && manifestAssetCount(manifest) > len(cachedAssets) {
 		// More is waiting and the last download worked: fetch the next item
 		// now instead of after the poll interval, so the whole playlist is on
@@ -720,6 +749,28 @@ func (s *Service) syncManifest(ctx context.Context, credential string) error {
 		s.requestSync()
 	}
 	return nil
+}
+
+// retainedEarlierAssets is every saved file from earlier content that is still
+// on the card and not part of the current content. Files are only deleted when
+// space runs short, so a record is dropped once its file is gone.
+func (s *Service) retainedEarlierAssets(current map[string]state.AssetRecord, earlier ...map[string]state.AssetRecord) map[string]state.AssetRecord {
+	retained := map[string]state.AssetRecord{}
+	for _, records := range earlier {
+		for id, record := range records {
+			if _, inUse := current[id]; inUse {
+				continue
+			}
+			if _, seen := retained[id]; seen {
+				continue
+			}
+			if !fileExists(filepath.Join(s.config.StorageRoot, record.FileName)) {
+				continue
+			}
+			retained[id] = record
+		}
+	}
+	return retained
 }
 
 // savedNewAsset reports whether a sync put a file on the card that the
@@ -1019,9 +1070,9 @@ func formatBytes(value int64) string {
 
 // freeCacheSpace deletes cached files that neither the content on screen nor
 // the incoming manifest uses: media from an older playlist kept for reuse, and
-// leftovers of downloads for items that were since removed. Without it a
-// nearly full card could never take new content, because old files are
-// otherwise only pruned after a sync succeeds.
+// leftovers of downloads for items that were since removed. This is the only
+// place saved media from earlier content is deleted: it is kept for reuse
+// until a new download needs the room.
 func (s *Service) freeCacheSpace(manifest *remote.DeviceManifest, admitted map[string]state.AssetRecord) {
 	keepIDs := manifestAssetIDs(manifest)
 	keepFiles := map[string]struct{}{}
