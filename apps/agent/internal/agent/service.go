@@ -688,13 +688,18 @@ func (s *Service) syncManifest(ctx context.Context, credential string) error {
 		// Tell the dashboard about a new problem, or that one cleared.
 		defer s.requestHeartbeat()
 	}
+	// Media from earlier content stays on the card, and on record so it can be
+	// reused, until the card needs the space (freeCacheSpace). Switching a
+	// screen to another playlist and back must not throw away a playlist that
+	// took hours to download.
+	earlierAssets := s.retainedEarlierAssets(cachedAssets, previousAssets, previousState.PreviousCachedAssets)
 	if err := s.store.Update(func(next *state.DeviceState) {
 		next.SyncError = syncIssue
 		next.PendingItems = max(0, manifestAssetCount(manifest)-len(cachedAssets))
 		next.DeviceID = manifest.DeviceID
 		next.ManifestVersion = manifest.ManifestVersion
 		next.PreviousManifestVersion = previousState.ManifestVersion
-		next.PreviousCachedAssets = previousAssets
+		next.PreviousCachedAssets = earlierAssets
 		next.LastSyncAt = nowRFC3339()
 		next.LastCloudContactAt = nowRFC3339()
 		next.CachedAssets = cachedAssets
@@ -702,16 +707,6 @@ func (s *Service) syncManifest(ctx context.Context, credential string) error {
 		return err
 	}
 
-	retained := make(map[string]state.AssetRecord, len(cachedAssets)+len(previousAssets))
-	for id, record := range cachedAssets {
-		retained[id] = record
-	}
-	for id, record := range previousAssets {
-		if _, ok := retained[id]; !ok {
-			retained[id] = record
-		}
-	}
-	s.pruneCachedAssets(previousState.PreviousCachedAssets, retained)
 	if savedNewAsset(previousAssets, cachedAssets) && manifestAssetCount(manifest) > len(cachedAssets) {
 		// More is waiting and the last download worked: fetch the next item
 		// now instead of after the poll interval, so the whole playlist is on
@@ -720,6 +715,28 @@ func (s *Service) syncManifest(ctx context.Context, credential string) error {
 		s.requestSync()
 	}
 	return nil
+}
+
+// retainedEarlierAssets is every saved file from earlier content that is still
+// on the card and not part of the current content. Files are only deleted when
+// space runs short, so a record is dropped once its file is gone.
+func (s *Service) retainedEarlierAssets(current map[string]state.AssetRecord, earlier ...map[string]state.AssetRecord) map[string]state.AssetRecord {
+	retained := map[string]state.AssetRecord{}
+	for _, records := range earlier {
+		for id, record := range records {
+			if _, inUse := current[id]; inUse {
+				continue
+			}
+			if _, seen := retained[id]; seen {
+				continue
+			}
+			if !fileExists(filepath.Join(s.config.StorageRoot, record.FileName)) {
+				continue
+			}
+			retained[id] = record
+		}
+	}
+	return retained
 }
 
 // savedNewAsset reports whether a sync put a file on the card that the
@@ -1019,9 +1036,9 @@ func formatBytes(value int64) string {
 
 // freeCacheSpace deletes cached files that neither the content on screen nor
 // the incoming manifest uses: media from an older playlist kept for reuse, and
-// leftovers of downloads for items that were since removed. Without it a
-// nearly full card could never take new content, because old files are
-// otherwise only pruned after a sync succeeds.
+// leftovers of downloads for items that were since removed. This is the only
+// place saved media from earlier content is deleted: it is kept for reuse
+// until a new download needs the room.
 func (s *Service) freeCacheSpace(manifest *remote.DeviceManifest, admitted map[string]state.AssetRecord) {
 	keepIDs := manifestAssetIDs(manifest)
 	keepFiles := map[string]struct{}{}
